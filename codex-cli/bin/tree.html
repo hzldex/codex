@@ -234,6 +234,147 @@
         width: 10px;
       }
     }
+
+    dialog {
+      border: 1px solid #ccd7d5;
+      border-radius: 16px;
+      max-width: min(420px, 94vw);
+      width: 100%;
+      padding: 20px;
+      color: inherit;
+    }
+    dialog::backdrop {
+      background: #15292355;
+    }
+    dialog h2 {
+      margin: 0;
+      font-size: 18px;
+    }
+    dialog p {
+      color: #60716d;
+    }
+    dialog input,
+    dialog select {
+      width: 100%;
+      margin-bottom: 16px;
+      font: inherit;
+      padding: 10px;
+      border: 1px solid #bdc8c6;
+      border-radius: 8px;
+      color: inherit;
+      background: inherit;
+    }
+    #actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .primary {
+      background: #126551;
+      color: white;
+      border-color: #126551;
+    }
+    .primary:hover {
+      background: #0a4c3c;
+    }
+    .edit {
+      background: transparent;
+      color: #536562;
+      border: 0;
+      padding: 4px 9px;
+      font-size: 17px;
+    }
+    .row.dragover,
+    #tree.dragout {
+      outline: 2px dashed #0b927a;
+      background: #ebfaf5;
+    }
+    .grip {
+      touch-action: none;
+      user-select: none;
+      color: #778581;
+      font-size: 19px;
+      line-height: 1;
+      padding: 9px 5px;
+      border: none;
+      background: transparent;
+
+      cursor: grab;
+    }
+    #notice {
+      color: #a34127;
+      margin: 8px 0;
+    }
+    #notice:empty {
+      display: none;
+    }
+    .manual {
+      color: #13745f;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    @media (max-width: 600px) {
+      .row {
+        position: relative;
+        padding: 9px 4px;
+      }
+      .title {
+        padding-right: 34px;
+      }
+      .status,
+      .receipt {
+        margin-left: 33px;
+      }
+      .edit {
+        position: absolute;
+        right: 0;
+        top: 10px;
+      }
+      .receipt + .status {
+        margin-left: 6px;
+      }
+    }
+    @media (prefers-color-scheme: dark) {
+      body {
+        background: #181b1a;
+        color: #edf2f0;
+      }
+      button,
+      input,
+      section,
+      dialog,
+      dialog select,
+      .count {
+        background: #232826;
+        color: inherit;
+        border-color: #424c48;
+      }
+      .primary {
+        background: #136854;
+      }
+      .folder,
+      small,
+      footer,
+      .status,
+      dialog p,
+      .edit {
+        color: #acbbb6;
+      }
+      .receipt,
+      .manual {
+        color: #79dcc1;
+      }
+      .row:hover,
+      button:hover,
+      .row.dragover {
+        background: #2b3c36;
+      }
+      #notice {
+        color: #ffaf8d;
+      }
+    }
   </style>
   <main>
     <header>
@@ -243,7 +384,16 @@
     <nav>
       <input id="search" type="search" /><button id="expand"></button
       ><button id="collapse"></button>
+      <button class="primary" id="add" hidden></button>
     </nav>
+    <div id="notice" role="alert"></div>
+    <dialog id="editor" aria-labelledby="edit-title">
+      <h2 id="edit-title"></h2>
+      <p id="description"></p>
+      <input id="thread" autocomplete="off" hidden />
+      <select id="parents" hidden></select>
+      <div id="actions"></div>
+    </dialog>
     <section id="tree"></section>
     <footer>
       <span id="hint"></span><span id="stamp" role="status"></span>
@@ -253,11 +403,17 @@
     { "TREE_DATA": true }
   </script>
   <script>
-    let { rows, live } = JSON.parse(
-      document.getElementById("model").textContent,
-    );
+    let {
+      rows,
+      live,
+      mcp = false,
+      extra = [],
+      revision = 0,
+    } = JSON.parse(document.getElementById("model").textContent);
     const $ = (id) => document.getElementById(id);
-    const zh = navigator.language.startsWith("zh");
+    const zh =
+      navigator.language.startsWith("zh") ||
+      new Intl.DateTimeFormat().resolvedOptions().timeZone === "Asia/Shanghai";
     const t = (en, cn) => (zh ? cn : en);
     document.documentElement.lang = zh ? "zh-CN" : "en";
     $("heading").textContent = t("Session tree", "会话树");
@@ -272,6 +428,11 @@
       "Open a title in Codex · Status reflects saved turns only",
       "点击标题回到 Codex · 状态仅代表已保存的轮次",
     );
+    if (live || mcp)
+      $("hint").textContent = t(
+        "Drag ⠿ onto a parent · ••• to detach or restore",
+        "拖动 ⠿ 到上级会话 · 点 ••• 解绑或恢复默认",
+      );
     const statuses = {
       completed: t("Turn complete", "本轮已完成"),
       failed: t("Failed", "失败"),
@@ -279,7 +440,182 @@
       empty: t("No turns", "暂无记录"),
       unknown: t("Unconfirmed", "待确认"),
     };
+    const editable = live || mcp;
     const folded = new Set();
+    let dragged = null;
+    let busy = false;
+    let sequence = 0;
+    const pending = new Map();
+    function post(message) {
+      parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+    }
+    function call(method, params) {
+      return new Promise((resolve, reject) => {
+        const id = ++sequence;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(Error("timeout"));
+        }, 30000);
+        pending.set(id, (result) => {
+          clearTimeout(timer);
+          result.error ? reject(Error()) : resolve(result.result);
+        });
+        post({ id, method, params });
+      });
+    }
+    if (mcp)
+      window.addEventListener("message", (event) => {
+        if (event.source !== parent || event.data?.jsonrpc !== "2.0") return;
+        const message = event.data;
+        if (pending.has(message.id)) {
+          pending.get(message.id)(message);
+          pending.delete(message.id);
+        }
+      });
+    async function request(action) {
+      if (mcp) {
+        const result = await call("tools/call", {
+          name: "session_hub_view",
+          arguments: action ? { action } : {},
+        });
+        if (result.isError || !result.structuredContent) throw Error();
+        return result.structuredContent;
+      }
+      const res = await fetch(
+        location.pathname + "/tree",
+        action
+          ? {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(action),
+            }
+          : { cache: "no-store" },
+      );
+      if (!res.ok) throw Error();
+      return res.json();
+    }
+    function notice(msg) {
+      $("notice").textContent = msg;
+    }
+    function apply(view) {
+      rows = view.rows;
+      revision = view.revision;
+      extra = view.extra;
+      folded.clear();
+      flatten(rows).forEach((r) => {
+        if (r.folded) folded.add(r.id);
+      });
+      render();
+    }
+    async function save(action) {
+      if (!editable) return render();
+      if (busy) {
+        notice(t("Busy. Retry shortly.", "正在刷新，请稍后重试"));
+        return;
+      }
+      busy = true;
+      try {
+        const next = await request({ ...action, revision });
+        if (action.op !== "fold") $("search").value = "";
+        apply(next);
+        notice("");
+        $("stamp").textContent = t("Saved locally", "已保存到本机");
+      } catch {
+        $("stamp").textContent = t("Change rejected", "更改未生效");
+        notice(
+          t(
+            "Not saved. Check the ID, circular links or changes in another view.",
+            "未保存，请检查会话 ID、循环绑定或其他窗口的更新。",
+          ),
+        );
+        try {
+          apply(await request());
+        } catch {}
+      } finally {
+        busy = false;
+      }
+    }
+    function fold() {
+      return save({ op: "fold", ids: [...folded] });
+    }
+    function edit(r) {
+      const input = $("thread"),
+        select = $("parents"),
+        dialog = $("editor");
+      input.hidden = !!r;
+      select.hidden = !r;
+      $("edit-title").textContent = r
+        ? r.title
+        : t("Add existing session", "添加已有会话");
+      $("description").textContent = r
+        ? t(
+            "Choose a display parent. This does not change messages or permissions.",
+            "选择上级会话。只调整展示，不移动原会话，也不改变消息权限。",
+          )
+        : t(
+            "Paste an existing local thread ID or link.",
+            "粘贴本机已有会话的 ID 或 codex://threads/ 链接。",
+          );
+      $("actions").replaceChildren();
+      function button(label, fn, primary = false) {
+        const b = element("button", primary ? "primary" : "", label);
+        b.onclick = () => {
+          dialog.close();
+          fn?.();
+        };
+        $("actions").append(b);
+      }
+      if (r) {
+        select.setAttribute("aria-label", t("Parent session", "上级会话"));
+        select.replaceChildren(
+          new Option(t("Top level", "顶层（解除绑定）"), ""),
+        );
+        const excluded = new Set(flatten([r]).map((x) => x.id));
+        for (const x of flatten(rows))
+          if (!excluded.has(x.id))
+            select.add(new Option(x.title + " · " + x.id.slice(-6), x.id));
+        select.value = r.parent || "";
+        button(
+          t("Save", "保存"),
+          () => save({ op: "bind", id: r.id, parent: select.value || null }),
+          true,
+        );
+        button(t("Detach", "移到顶层"), () =>
+          save({ op: "bind", id: r.id, parent: null }),
+        );
+        if (r.manual)
+          button(t("Restore creator", "恢复默认"), () =>
+            save({ op: "reset", id: r.id }),
+          );
+        if (extra.includes(r.id))
+          button(t("Remove from view", "移出此视图"), () =>
+            save({ op: "remove", id: r.id }),
+          );
+      } else {
+        input.value = "";
+        input.placeholder = "codex://threads/…";
+        input.setAttribute("aria-label", t("Session ID", "会话 ID"));
+        button(
+          t("Add", "添加"),
+          () =>
+            save({
+              op: "add",
+              id: input.value
+                .trim()
+                .replace(/^codex:\/\/threads\//i, "")
+                .split(/[?#]/)[0]
+                .toLowerCase(),
+            }),
+          true,
+        );
+      }
+      button(t("Cancel", "取消"));
+      dialog.showModal();
+      (r ? select : input).focus();
+    }
+    $("add").hidden = !editable;
+    $("add").textContent = t("+ Session", "＋ 添加会话");
+    $("add").onclick = () => edit(null);
     const flatten = (nodes) =>
       nodes.flatMap((r) => [r, ...flatten(r.children)]);
     function element(tag, cls, text) {
@@ -310,7 +646,10 @@
       }
       rows.forEach(mark);
       $("stats").textContent = t(
-        matches.size + " sessions · " + rows.length + " roots",
+        matches.size +
+          " sessions · " +
+          rows.length +
+          (rows.length === 1 ? " root" : " roots"),
         matches.size + " 个会话 · " + rows.length + " 个根节点",
       );
       function branch(nodes) {
@@ -339,8 +678,7 @@
             toggle.onclick = () => {
               if (open) folded.add(r.id);
               else folded.delete(r.id);
-              render();
-              $(toggle.id).focus();
+              fold().then(() => $(toggle.id)?.focus());
             };
           }
           const info = element("div", "info"),
@@ -362,13 +700,19 @@
               r.folder + "  ·  " + date + "  ·  " + r.id.slice(-6),
             ),
           );
+          if (r.manual)
+            info.lastChild.prepend(
+              element("span", "manual", t("Manual · ", "手动 · ")),
+            );
           title.append(toggle, info);
           if (kids.length) title.append(element("span", "count", kids.length));
           row.append(title);
           if (byId.has(r.callback)) {
             const sender = byId.get(r.callback);
             const linked =
-              sender.parent === r.id &&
+              (Object.hasOwn(sender, "creator")
+                ? sender.creator
+                : sender.parent) === r.id &&
               r.rootTurn &&
               r.rootTurn === sender.turn;
             const receipt = element(
@@ -387,6 +731,59 @@
               statuses[r.status] || statuses.unknown,
             ),
           );
+          if (editable) {
+            const menu = element("button", "edit", "•••");
+            menu.setAttribute("aria-label", t("Move ", "调整归属 ") + r.title);
+            menu.onclick = () => edit(r);
+            row.append(menu);
+            row.oncontextmenu = (e) => {
+              e.preventDefault();
+              edit(r);
+            };
+            row.dataset.thread = r.id;
+            const handle = element("button", "grip", "⠿");
+            handle.setAttribute(
+              "aria-label",
+              t("Drag or move ", "拖动或移动 ") + r.title,
+            );
+            handle.title = t("Drag onto a parent", "拖到上级会话上");
+            title.prepend(handle);
+            handle.onkeydown = (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                edit(r);
+              }
+            };
+            handle.onpointerdown = (e) => {
+              if (e.button !== 0 || busy || dragged) return;
+              e.preventDefault();
+              dragged = r.id;
+              handle.setPointerCapture(e.pointerId);
+              let target = null;
+              function point(event) {
+                target?.classList.remove("dragover");
+                target = document
+                  .elementFromPoint(event.clientX, event.clientY)
+                  ?.closest(".row");
+                if (target === row) target = null;
+                target?.classList.add("dragover");
+              }
+              handle.onpointermove = point;
+              handle.onlostpointercapture = () => {
+                target?.classList.remove("dragover");
+                dragged = null;
+                handle.onpointermove =
+                  handle.onpointerup =
+                  handle.onlostpointercapture =
+                    null;
+              };
+              handle.onpointerup = (event) => {
+                point(event);
+                if (target)
+                  save({ op: "bind", id: r.id, parent: target.dataset.thread });
+              };
+            };
+          }
           li.append(row);
           if (open && kids.length) li.append(branch(kids));
           ul.append(li);
@@ -402,29 +799,29 @@
     $("search").oninput = render;
     $("expand").onclick = () => {
       folded.clear();
-      render();
+      fold();
     };
     $("collapse").onclick = () => {
       $("search").value = "";
-      flatten(rows).forEach((r) => folded.add(r.id));
-      render();
+      flatten(rows)
+        .filter((r) => r.children.length)
+        .forEach((r) => folded.add(r.id));
+      fold();
     };
-    $("stamp").textContent = live
+    $("stamp").textContent = editable
       ? t("Live · 15s", "每 15 秒刷新")
       : t("Snapshot", "快照");
-    render();
     async function update() {
+      if (document.hidden || busy || dragged || $("editor").open) return;
+      busy = true;
       try {
-        if (document.hidden) return;
-        const res = await fetch(location.pathname + "/tree", {
-          cache: "no-store",
-        });
-        if (!res.ok) throw Error();
-        const next = await res.json();
-        if (JSON.stringify(next) !== JSON.stringify(rows)) {
+        const next = await request();
+        if (
+          next.revision !== revision ||
+          JSON.stringify(next.rows) !== JSON.stringify(rows)
+        ) {
           const focus = document.activeElement.id;
-          rows = next;
-          render();
+          apply(next);
           $(focus)?.focus({ preventScroll: true });
         }
         $("stamp").textContent =
@@ -435,9 +832,24 @@
           "连接中断 · 显示上次结果",
         );
       } finally {
-        setTimeout(update, 15000);
+        busy = false;
       }
     }
-    if (live) setTimeout(update, 15000);
+    async function init() {
+      if (mcp) {
+        $("stamp").textContent = t("Connecting", "正在连接");
+        await call("ui/initialize", {
+          appInfo: { name: "Session Hub", version: "0.2.1" },
+          appCapabilities: {},
+          protocolVersion: "2026-01-26",
+        });
+        post({ method: "ui/notifications/initialized" });
+        await update();
+      } else apply({ rows, revision, extra });
+      if (editable) setInterval(update, 15000);
+    }
+    init().catch(() =>
+      notice(t("Unable to connect to the host.", "无法连接插件宿主。")),
+    );
   </script>
 </html>

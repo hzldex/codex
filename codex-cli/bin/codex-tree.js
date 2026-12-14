@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Read-only companion to the npm CLI. Never resume a thread in a second runtime.
+// Session navigation companion to the npm CLI. Never resume a thread in a second runtime.
+import { createHub } from "./session-hub.js";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
@@ -77,10 +78,14 @@ export function forest(rows) {
   return roots;
 }
 
-function appServer() {
-  const child = spawn("codex", ["app-server", "--listen", "stdio://"], {
-    stdio: ["pipe", "pipe", "ignore"],
-  });
+export function appServer() {
+  const child = spawn(
+    process.env.SESSION_HUB_CODEX || "codex",
+    ["app-server", "--listen", "stdio://"],
+    {
+      stdio: ["pipe", "pipe", "ignore"],
+    },
+  );
   const lines = createInterface({ input: child.stdout })[
     Symbol.asyncIterator
   ]();
@@ -132,30 +137,44 @@ function appServer() {
   };
 }
 
-export async function snapshot(request, { ids, paths }, cache = new Map()) {
+export async function snapshot(
+  request,
+  { ids, paths },
+  cache = new Map(),
+  extra = [],
+) {
   const filter = ids.size
     ? { includedThreadIds: [...ids] }
     : { cwd: [...paths] };
   const threads = new Map();
-  let cursor = null;
-  do {
-    const page = await request("thread/list", {
-      ...filter,
-      cursor,
-      currentAccountOnly: true,
-      useStateDbOnly: true,
-      limit: 100,
-      sortKey: "updated_at",
-    });
-    for (const t of page.data) {
-      if (!uuid.test(t.id) || !(ids.size ? ids.has(t.id) : paths.has(t.cwd)))
-        continue;
-      threads.set(t.id, t);
-    }
-    cursor = page.nextCursor;
-  } while (cursor);
+  const queries = [filter];
+  if (extra.length) queries.push({ includedThreadIds: extra });
+  for (const query of queries) {
+    let cursor = null;
+    do {
+      const page = await request("thread/list", {
+        ...query,
+        cursor,
+        currentAccountOnly: true,
+        useStateDbOnly: true,
+        limit: 100,
+        sortKey: "updated_at",
+      });
+      for (const t of page.data) {
+        if (
+          !uuid.test(t.id) ||
+          !(query.includedThreadIds
+            ? query.includedThreadIds.includes(t.id)
+            : paths.has(t.cwd))
+        )
+          continue;
+        threads.set(t.id, t);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+  }
 
-  if (ids.size && ids.size !== threads.size)
+  if (!extra.length && ids.size && ids.size !== threads.size)
     throw new Error(
       "One or more requested threads are unavailable to the current account.",
     );
@@ -243,41 +262,56 @@ export function outline(rows, prefix = "") {
     .trimEnd();
 }
 
-export function html(rows, live = false) {
-  const data = JSON.stringify({ rows, live }).replaceAll("<", "\\u003c");
+export function html(rows, live = false, extra = {}) {
+  const data = JSON.stringify({ rows, live, ...extra }).replaceAll(
+    "<",
+    "\\u003c",
+  );
   return readFileSync(new URL("./tree.html", import.meta.url), "utf8").replace(
     /{\s*"TREE_DATA"\s*:\s*true\s*}/,
     () => data,
   );
 }
 
-function serve(refresh, close) {
+function serve(hub, close) {
   const key = "/" + randomBytes(24).toString("hex");
-  let active;
+
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Frame-Options", "DENY");
     if (
-      req.method !== "GET" ||
+      !(
+        req.method === "GET" ||
+        (req.method === "POST" &&
+          req.url === key + "/tree" &&
+          req.headers.origin === "http://" + address &&
+          req.headers["content-type"] === "application/json")
+      ) ||
       req.headers.host !== address ||
       ![key, key + "/tree"].includes(req.url)
     )
       return res.writeHead(404).end();
     try {
-      active ??= refresh().finally(() => {
-        active = null;
-      });
-      const rows = await active;
+      let action;
+      if (req.method === "POST") {
+        let body = "";
+        for await (const chunk of req.setEncoding("utf8")) {
+          body += chunk;
+          if (body.length > 65536) return res.writeHead(413).end();
+        }
+        action = JSON.parse(body);
+      }
+      const view = await hub(action);
       const page = req.url === key;
       res.setHeader(
         "Content-Type",
         page ? "text/html; charset=utf-8" : "application/json",
       );
-      res.end(page ? html(rows, true) : JSON.stringify(rows));
+      res.end(page ? html(view.rows, true, view) : JSON.stringify(view));
     } catch (e) {
       console.error(e.message);
-      res.writeHead(503).end();
+      res.writeHead(409).end("Refresh and retry");
     }
   });
   let address;
@@ -302,7 +336,14 @@ async function main() {
   try {
     await api.start();
     if (args.mode === "live") {
-      serve(refresh, api.close);
+      serve(
+        createHub(
+          args,
+          (extra) => snapshot(api.request, args, cache, extra),
+          forest,
+        ),
+        api.close,
+      );
       serving = true;
       return;
     }

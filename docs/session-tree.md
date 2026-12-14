@@ -39,3 +39,46 @@ node codex-cli/bin/codex-tree.js --cwd /path/to/project --html > sessions.html
   **Unconfirmed**.
 
 Run the focused tests with `node --test codex-cli/tests/session-tree.test.mjs`.
+
+## Organize existing chats in Session Hub
+
+In live mode or in the local plugin, drag the grip onto the desired parent
+or open the row menu to choose one. Detach moves the row to the top level.
+Restore creator clears the manual override. Add an existing chat by pasting
+its UUID or a Codex thread URL. Removing an added chat from this view leaves
+the original conversation untouched. Search temporarily expands matches.
+
+The plugin and live page share a layout when launched with the same initial
+set of directories or IDs. Layouts live under `$CODEX_HOME/session-hub`
+(default `~/.codex/session-hub`) with one file per scope. They contain IDs,
+display overrides, collapsed nodes and a revision counter. They do not change
+the host's project, worktree, archive status, notification policies or agent
+permissions. Treat the layout and local URL as private. A stale edit is
+rejected if another window has saved a newer layout.
+
+## Local Desktop plugin
+
+From the repository root, pick an unused directory outside the checkout.
+Staging copies the UI and server there and records the selected scope and the
+absolute paths of Node and Codex. Use Node 18+ and an executable Codex path.
+Do not publish the generated directory. The preview below uses the same scope.
+
+```sh
+market="$HOME/.local/share/codex-session-hub"
+node codex-cli/scripts/stage-session-hub.mjs "$market" "$(command -v codex)" --id "$HUB_ID" --id "$CHILD_ID"
+codex plugin marketplace add "$market"
+codex plugin add session-hub@session-hub-local
+node codex-cli/bin/codex-tree.js --id "$HUB_ID" --id "$CHILD_ID" --live
+```
+
+The stdio server advertises a global app and a thread panel via
+[OpenAI MCP Extensions](https://developers.openai.com/plugins/build/extensions).
+The host controls entrypoint availability and custom link navigation. Use
+the private live URL when the host does not expose local panels. The two
+app-only tools load the view and manage layout data. Neither sends a message.
+To uninstall, run `codex plugin remove session-hub@session-hub-local` and
+`codex plugin marketplace remove session-hub-local`. This leaves the staged
+source and user layouts in place.
+
+Run the layout and reader tests with
+`node --test codex-cli/tests/session-hub.test.mjs codex-cli/tests/session-tree.test.mjs`.
