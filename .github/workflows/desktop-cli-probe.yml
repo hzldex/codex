@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 115
     env:
       STABLE_GIT_COMMIT: 50c90d2e9294930c2a5ee77eb106498f1e2a096e
@@ -15,7 +15,8 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
-      CARGO_NET_RETRY: "5"
+      CARGO_NET_RETRY: "3"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -31,6 +32,11 @@ jobs:
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: aarch64-apple-darwin
+      - name: Stage verified V8 source using upstream macOS CI helper
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/openai/codex/24f51576fa4688bab21f76907023ba7c80316e97/.github/scripts/prebuilt_v8_source.py -o .github/scripts/prebuilt_v8_source.py
+          test "$(git hash-object .github/scripts/prebuilt_v8_source.py)" = 819534618d73e35f258f8aece86d6fde48a1c8c9
+          python3 .github/scripts/prebuilt_v8_source.py
       - name: Build unmodified CLI and Code Mode Host
         working-directory: codex-rs
         run: |
