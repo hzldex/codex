@@ -40,6 +40,17 @@ jobs:
       - name: Build unmodified CLI and Code Mode Host
         working-directory: codex-rs
         run: |
+          cp Cargo.lock "$RUNNER_TEMP/before.lock"
+          cargo +1.99.1 metadata --format-version 1 --filter-platform aarch64-apple-darwin >/dev/null
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import os, tomllib
+          def deps(p):
+              return {(r["name"],r["version"],r["source"],r.get("checksum")) for r in tomllib.loads(p.read_text())["package"] if "source" in r}
+          added = deps(Path("Cargo.lock")) - deps(Path(os.environ["RUNNER_TEMP"])/"before.lock")
+          if added:
+              raise SystemExit(f"Unexpected changes to upstream dependencies: {added}")
+          PYTHON
           cargo +1.99.1 build --release --locked --target aarch64-apple-darwin --bin codex --bin codex-code-mode-host -j 3
       - name: Smoke test and package
         run: |
