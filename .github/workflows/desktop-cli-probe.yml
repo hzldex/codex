@@ -1,0 +1,51 @@
+name: Desktop CLI compatibility probe
+on:
+  push:
+    branches: [lab/desktop-01774]
+    paths: [.github/workflows/desktop-cli-probe.yml]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 115
+    env:
+      STABLE_GIT_COMMIT: 50c90d2e9294930c2a5ee77eb106498f1e2a096e
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_NET_RETRY: "5"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: openai/codex
+          ref: 50c90d2e9294930c2a5ee77eb106498f1e2a096e
+          persist-credentials: false
+      - name: Verify upstream and platform
+        run: |
+          test "$(git rev-parse HEAD)" = "$STABLE_GIT_COMMIT"
+          test "$(uname -m)" = arm64
+          df -h .
+          rustup toolchain install 1.99.1 --profile minimal
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: aarch64-apple-darwin
+      - name: Build unmodified CLI and Code Mode Host
+        working-directory: codex-rs
+        run: |
+          cargo +1.99.1 build --release --locked --target aarch64-apple-darwin --bin codex --bin codex-code-mode-host -j 3
+      - name: Smoke test and package
+        run: |
+          cd codex-rs/target/aarch64-apple-darwin/release
+          ./codex --version | grep -F 0.177.4
+          ./codex app-server --help >/dev/null
+          file codex codex-code-mode-host
+          codesign -dv codex 2>&1 | head -8
+          tar -czf "$GITHUB_WORKSPACE/cli-probe.tar.gz" codex codex-code-mode-host
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: codex-01774-macos-arm64
+          path: cli-probe.tar.gz
+          retention-days: 2
+          if-no-files-found: error
